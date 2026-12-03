@@ -14,9 +14,11 @@ for
 1. Define import 16 channel
 """
 import numpy as np
-from ._classes import SwimDataDict
+from zfish._classes import SwimDataDict
 import os
 import pickle
+
+import h5py
 
 class FileExtensionError(Exception):
     pass
@@ -377,3 +379,169 @@ def import_suite2p(file_dir: str)-> dict:
         'nframes': obj['nframes']
     }
     return trace
+
+import json
+import os
+
+import h5py
+import numpy as np
+
+
+def import_ztracker(file_dir: str) -> dict:
+    with h5py.File(os.path.join(file_dir, "res.h5"), "r") as handle:
+        dataset = handle["state"]
+        available = dataset.dtype.names
+
+        columns = [
+            "time_s", "trial_time_s", "xpos", "ypos", "orientation",
+            "speed", "angular_speed_rad_s", "forward_gain", "turn_gain",
+            "turn_sign", "swim_drive", "turn_drive", "passive_speed",
+            "n_trial", "opto_voltage", "opto_train_active",
+            "opto_train_id", "assay", "phase",
+        ]
+        columns += [
+            name
+            for name in (
+                "bend_deg", "raw_bend_deg", "baseline_deg", "host_time_s"
+            )
+            if name in available
+        ]
+
+        # Read selected columns without loading large JSON metadata columns.
+        state = dataset.fields(columns)[:]
+
+        res = {
+            "behav_time": state["time_s"],                      # Recording time, including calibration (s).
+            "behav_time_trial": state["trial_time_s"],          # Assay-owned trial/phase timer (s).
+            "behav_pos_x": state["xpos"],                       # Virtual x position; increases right (world fraction).
+            "behav_pos_y": state["ypos"],                       # Virtual y position; increases up (world fraction).
+            "behav_orient": state["orientation"],               # Virtual heading, clockwise from up (rad).
+            "behav_speed": state["speed"],                      # Virtual forward speed (world fractions/s).
+            "behav_angular_speed": state["angular_speed_rad_s"],  # Virtual angular velocity (rad/s).
+            "forward_gain": state["forward_gain"],              # Effective forward gain (world fractions/s per swim drive).
+            "turn_gain": state["turn_gain"],                    # Effective turning gain (deg/s per turn drive).
+            "turn_sign": state["turn_sign"],                    # Turning polarity: +1 natural, -1 reversed (unitless).
+            "swim_drive": state["swim_drive"],                  # Normalized swim command (unitless).
+            "turn_drive": state["turn_drive"],                  # Signed normalized turning command (unitless).
+            "passive_speed": state["passive_speed"],            # Assay-owned passive drift (world fractions/s).
+            "n_trials": state["n_trial"],                       # Completed-trial counter (count).
+            "opto_voltage": state["opto_voltage"],              # Requested LED on-level voltage, not measured light (V).
+            "opto_state": state["opto_train_active"].astype(np.int8),  # Software train active: 1/0; includes interpulse gaps.
+            "opto_train_id": state["opto_train_id"],            # Train identifier linking to opto.h5 (text).
+            "assay": state["assay"],                            # Behavioral assay name (text).
+            "phase": state["phase"],                            # Current assay phase (text).
+            "tail_angle": np.full(len(state), np.nan),          # Selected tail bend relative to rest (deg).
+            "raw_tail_angle": np.full(len(state), np.nan),      # Selected point angle before rest subtraction (deg).
+            "rest_angle": np.full(len(state), np.nan),          # Rest reference for the selected point (deg).
+        }
+
+        # Decode both previous fixed-length and current variable-length strings.
+        for key in ("opto_train_id", "assay", "phase"):
+            res[key] = np.array([
+                value.decode("utf-8") for value in res[key]
+            ])
+
+        angle_fields = {
+            "tail_angle": "bend_deg",
+            "raw_tail_angle": "raw_bend_deg",
+            "rest_angle": "baseline_deg",
+        }
+
+        missing_angles = {}
+        for key, name in angle_fields.items():
+            if name in available:
+                res[key] = state[name]
+            else:
+                missing_angles[key] = name
+
+        # Assay-specific state variables, aligned with behavioral time.
+        memory_rows = [{} for _ in range(len(state))]
+
+        if "assay_memory_json" in available:
+            memory_text = dataset.fields("assay_memory_json")[:]
+
+            for i, text in enumerate(memory_text):
+                memory_rows[i] = json.loads(text) if text else {}
+
+        # Previous format: retrieve missing angles and assay memory from
+        # JSON snapshots. Both formats publish snapshots at state-update rate.
+        if "states" in handle and (
+            missing_angles or "assay_memory_json" not in available
+        ):
+            snapshots = handle["states"].asstr()
+            count = min(len(state), len(snapshots))
+
+            for start in range(0, count, 1024):
+                texts = snapshots[start:min(start + 1024, count)]
+
+                for offset, text in enumerate(texts):
+                    i = start + offset
+                    row = json.loads(text)
+
+                    if "assay_memory_json" not in available:
+                        memory_rows[i] = (
+                            row.get("assay_memory")
+                            or row.get("memory")
+                            or row.get("system_state", {}).get("memory")
+                            or {}
+                        )
+
+                    if missing_angles:
+                        if "angle_measurement" in row:
+                            measurement = row["angle_measurement"] or {}
+                        else:
+                            measurement = (
+                                row.get("system_state", {}).get("motion")
+                                or row.get("behavior")
+                                or {}
+                            )
+
+                        for key, name in missing_angles.items():
+                            value = measurement.get(name)
+                            if value is not None:
+                                res[key][i] = value
+
+        res["assay_memory"] = {}  # Assay-specific arrays; units depend on the variable.
+
+        # Use every key observed throughout the recording, including keys
+        # introduced after initialization.
+        memory_keys = sorted({
+            key
+            for memory in memory_rows
+            for key in memory
+        })
+
+        for key in memory_keys:
+            values = [memory.get(key) for memory in memory_rows]
+
+            if all(
+                value is None or isinstance(value, (bool, int, float))
+                for value in values
+            ):
+                # Preserve integer/bool types when complete; use NaN for
+                # missing numeric values.
+                values = [
+                    np.nan if value is None else value
+                    for value in values
+                ]
+                res["assay_memory"][key] = np.asarray(values)
+            else:
+                # Preserve strings, missing values, lists and dictionaries.
+                array = np.empty(len(values), dtype=object)
+                array[:] = values
+                res["assay_memory"][key] = array
+
+        origin = handle.attrs.get("host_monotonic_start_s")
+        if origin is None:
+            origin = state["host_time_s"][0] - state["time_s"][0]
+
+        res["pose"] = handle["poses"][:]  # Selected poses (D, K, 3): upright x/y (pixels), confidence (unitless).
+        res["pose_time"] = (
+            handle["pose_host_received_s"][:] - float(origin)
+        )  # Frame host-receipt time on the recording clock (s).
+        res["pose_frame_id"] = handle["pose_frame_ids"][:]  # Source frame identifier for each decoded pose (integer).
+        res["behav_source_frame_id"] = dataset["source_frame_id"]  # Latest pose-source frame referenced by each state (integer).
+        res["decoded_this_update"] = dataset["decoded_this_update"]  # Whether this control update accepted a new pose (bool).
+
+    return res      
+        
