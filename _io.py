@@ -17,7 +17,8 @@ import numpy as np
 from zfish._classes import SwimDataDict
 import os
 import pickle
-
+import json
+import os
 import h5py
 
 class FileExtensionError(Exception):
@@ -380,11 +381,7 @@ def import_suite2p(file_dir: str)-> dict:
     }
     return trace
 
-import json
-import os
 
-import h5py
-import numpy as np
 
 
 def import_ztracker(file_dir: str) -> dict:
@@ -412,7 +409,7 @@ def import_ztracker(file_dir: str) -> dict:
 
         res = {
             "behav_time": state["time_s"],                      # Recording time, including calibration (s).
-            "behav_time_trial": state["trial_time_s"],          # Assay-owned trial/phase timer (s).
+            "behav_time_trial": state["trial_time_s"],          # Assay-owned trial/phase timer (s).                 # Assay time (s).
             "behav_pos_x": state["xpos"],                       # Virtual x position; increases right (world fraction).
             "behav_pos_y": state["ypos"],                       # Virtual y position; increases up (world fraction).
             "behav_orient": state["orientation"],               # Virtual heading, clockwise from up (rad).
